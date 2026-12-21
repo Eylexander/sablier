@@ -2,8 +2,12 @@ package com.eylexander.sablier
 
 import android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED
 import android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED
+import android.app.usage.UsageEvents.Event.ACTIVITY_STOPPED
+import android.app.usage.UsageEvents.Event.SCREEN_INTERACTIVE
 import android.app.usage.UsageEvents.Event.SCREEN_NON_INTERACTIVE
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 // cd android && ./gradlew :app:testDebugUnitTest
@@ -11,6 +15,15 @@ class HourglassTest {
     private val min = 60_000L
     private val hour = 60 * min
     private val insta = setOf("com.instagram.android")
+
+    private fun on(cls: String, t: Long) = Move(ACTIVITY_RESUMED, "com.instagram.android", cls, t)
+    private fun off(cls: String, t: Long) = Move(ACTIVITY_PAUSED, "com.instagram.android", cls, t)
+    private fun other(t: Long) = Move(ACTIVITY_RESUMED, "com.android.launcher", "Launcher", t)
+    private fun otherOff(t: Long) = Move(ACTIVITY_PAUSED, "com.android.launcher", "Launcher", t)
+    private fun stop(cls: String, t: Long) = Move(ACTIVITY_STOPPED, "com.instagram.android", cls, t)
+    private fun screenOff(t: Long) = Move(SCREEN_NON_INTERACTIVE, "android", "", t)
+    private fun screenOn(t: Long) = Move(SCREEN_INTERACTIVE, "android", "", t)
+    private fun sessions(vararg events: Move, now: Long = 20 * min) = Hourglass.sessions(events.asSequence(), insta, 0, now)
 
     @Test
     fun usedClipsToTheWindow() {
@@ -43,58 +56,104 @@ class HourglassTest {
 
     @Test
     fun sessionsFromEvents() {
-        val events = sequenceOf(
-            Triple(ACTIVITY_PAUSED, "com.instagram.android", 2 * min), // was open when the window started
-            Triple(ACTIVITY_RESUMED, "com.whatsapp", 3 * min),
-            Triple(ACTIVITY_RESUMED, "com.instagram.android", 10 * min),
-            Triple(ACTIVITY_RESUMED, "com.whatsapp", 12 * min), // switched without a pause event
-            Triple(ACTIVITY_RESUMED, "com.instagram.android", 20 * min),
-            Triple(SCREEN_NON_INTERACTIVE, "android", 21 * min),
-            Triple(ACTIVITY_RESUMED, "com.instagram.android", 30 * min), // still on screen
+        val s = sessions(
+            off("Main", 2 * min), // was open when the window started
+            other(3 * min),
+            on("Main", 10 * min),
+            other(12 * min), // switched without a pause event
+            on("Main", 20 * min),
+            screenOff(21 * min),
+            on("Main", 30 * min), // still on screen
+            now = 31 * min,
         )
-        val s = Hourglass.sessions(events, insta, 0, 31 * min)
         assertEquals(listOf(Session(0, 2 * min), Session(10 * min, 12 * min), Session(20 * min, 21 * min), Session(30 * min, 31 * min)), s)
     }
 
     @Test
     fun anActivityPausedAfterTheNextOneResumedKeepsTheSession() {
-        val events = sequenceOf(
-            Triple(ACTIVITY_RESUMED, "com.instagram.android", 10 * min), // feed
-            Triple(ACTIVITY_RESUMED, "com.instagram.android", 11 * min), // reels, logged before the feed's pause
-            Triple(ACTIVITY_PAUSED, "com.instagram.android", 11 * min),
-            Triple(ACTIVITY_PAUSED, "com.instagram.android", 15 * min), // left
-        )
-        assertEquals(listOf(Session(10 * min, 15 * min)), Hourglass.sessions(events, insta, 0, 20 * min))
+        val all = listOf(Session(10 * min, 15 * min))
+        assertEquals(all, sessions(on("Main", 10 * min), on("Reels", 11 * min), off("Main", 11 * min), off("Reels", 15 * min)))
+        // Two screens of the same class.
+        assertEquals(all, sessions(on("Modal", 10 * min), on("Modal", 11 * min), off("Modal", 11 * min), off("Modal", 15 * min)))
+        // Already open when the window started.
+        assertEquals(listOf(Session(0, 15 * min)), sessions(on("Reels", 11 * min), off("Main", 11 * min), off("Reels", 15 * min)))
     }
 
     @Test
-    fun frontSeesEventsSharingAMillisecond() {
-        val events = sequenceOf(
-            Triple(ACTIVITY_PAUSED, "com.android.launcher", 3000L),
-            Triple(ACTIVITY_RESUMED, "com.instagram.android", 3000L),
+    fun leavingAndComingBackQuicklyStillCounts() {
+        // The first screen's pause comes after leaving and opening reels: still there at 20.
+        assertEquals(
+            listOf(Session(10 * min, 11 * min), Session(12 * min, 20 * min)),
+            sessions(on("Main", 10 * min), other(11 * min), on("Reels", 12 * min), off("Main", 12 * min + 5)),
         )
-        assertEquals("com.instagram.android", Hourglass.front(events, "com.android.launcher", 2000).pkg)
+        // Several times in a row.
+        assertEquals(
+            10 * min,
+            Hourglass.used(
+                sessions(
+                    on("Main", 5 * min), off("Main", 6 * min), other(6 * min), on("Main", 7 * min), off("Main", 8 * min),
+                    other(8 * min), on("Main", 12 * min), on("Reels", 13 * min), off("Main", 13 * min),
+                ),
+                0, 20 * min,
+            ),
+        )
     }
 
     @Test
-    fun frontFollowsTheEvents() {
-        val events = sequenceOf(
-            Triple(ACTIVITY_RESUMED, "com.whatsapp", 1000L), // seen by the last poll
-            Triple(ACTIVITY_RESUMED, "com.instagram.android", 3000L),
-            Triple(ACTIVITY_PAUSED, "com.instagram.android", 4000L),
+    fun screenOffAndOnStillCounts() {
+        val back = listOf(Session(10 * min, 11 * min), Session(12 * min, 20 * min))
+        // Off and on before the activity is paused: no new resume.
+        assertEquals(back, sessions(on("Reels", 10 * min), screenOff(11 * min), screenOn(12 * min)))
+        // Then a switch to another screen of the same class.
+        assertEquals(back, sessions(on("Modal", 10 * min), screenOff(11 * min), screenOn(12 * min), on("Modal", 13 * min), off("Modal", 13 * min)))
+        // The usual way: paused while off, so the lock screen doesn't count.
+        assertEquals(
+            listOf(Session(10 * min, 11 * min), Session(15 * min, 20 * min)),
+            sessions(on("Reels", 10 * min), screenOff(11 * min), off("Reels", 11 * min), screenOn(12 * min), on("Reels", 15 * min)),
         )
-        val f = Hourglass.front(events, "com.whatsapp", 2000)
-        assertEquals("com.instagram.android", f.pkg)
-        assertEquals(4000L, f.seen)
-        assertEquals(true, f.changed)
-        assertEquals(false, Hourglass.front(events, "com.instagram.android", 2000).changed) // same app
-        assertEquals(false, Hourglass.front(events, "com.whatsapp", 4000).changed) // nothing new
-        // Screen off and back on the same app: look again, it may be paused now.
-        val again = Hourglass.front(
-            sequenceOf(Triple(SCREEN_NON_INTERACTIVE, "android", 5000L), Triple(ACTIVITY_RESUMED, "com.instagram.android", 9000L)),
-            "com.instagram.android", 4000,
+        // Left before the screen went off: nothing more.
+        assertEquals(listOf(Session(10 * min, 11 * min)), sessions(on("Reels", 10 * min), other(11 * min), screenOff(12 * min), screenOn(13 * min)))
+    }
+
+    @Test
+    fun aHomeSwipeLetGoHalfwayStillCounts() {
+        // As logged by a Pixel 7 Pro (Android 17): the launcher comes and goes, Instagram never pauses.
+        val swipe = arrayOf(on("Main", 5 * min), other(6 * min), otherOff(7 * min))
+        assertEquals(listOf(Session(5 * min, 6 * min), Session(7 * min, 20 * min)), sessions(*swipe))
+        assertEquals(
+            listOf(Session(5 * min, 6 * min), Session(7 * min, 9 * min)),
+            sessions(*swipe, other(9 * min), off("Main", 9 * min + 1), stop("Main", 9 * min + 2), otherOff(12 * min)),
         )
-        assertEquals("com.instagram.android", again.pkg)
-        assertEquals(true, again.changed)
+        // The screen goes off during the swipe.
+        assertEquals(
+            listOf(Session(5 * min, 6 * min)),
+            sessions(on("Main", 5 * min), other(6 * min), screenOff(6 * min), otherOff(6 * min + 1), off("Main", 6 * min + 2)),
+        )
+    }
+
+    @Test
+    fun aStopWithoutAPauseEndsTheSession() {
+        assertEquals(
+            listOf(Session(5 * min, 6 * min)),
+            sessions(on("Main", 5 * min), other(6 * min), stop("Main", 6 * min + 1), otherOff(8 * min)),
+        )
+        // The stop of a screen replaced by another of the same class doesn't.
+        val s = sessions(on("Main", 5 * min), off("Main", 6 * min), on("Main", 6 * min), stop("Main", 7 * min))
+        assertEquals(listOf(Session(5 * min, 6 * min), Session(6 * min, 20 * min)), s)
+    }
+
+    @Test
+    fun changedSeesEveryReturn() {
+        val first = listOf(on("Main", 3000))
+        assertTrue(Hourglass.changed(first, emptySet()))
+        assertFalse(Hourglass.changed(first, first.toSet())) // polls overlap
+        // Out and back between two polls, the same app in front.
+        assertTrue(Hourglass.changed(first + other(3500) + on("Main", 3900), first.toSet()))
+        // Recorded late, or in the same millisecond as one already handled.
+        assertTrue(Hourglass.changed(listOf(on("Main", 2900), other(3000)), setOf(other(3000))))
+        assertTrue(Hourglass.changed(listOf(other(3000), on("Main", 3000)), setOf(other(3000))))
+        assertTrue(Hourglass.changed(listOf(otherOff(4000)), emptySet())) // a home swipe let go
+        assertTrue(Hourglass.changed(listOf(screenOn(4000)), emptySet()))
+        assertFalse(Hourglass.changed(listOf(screenOff(5000)), emptySet()))
     }
 }

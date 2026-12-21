@@ -48,9 +48,13 @@ The enforcement is native (it must run without the Flutter UI); Flutter is only 
   SharedPreferences (key `rules`), written only by Flutter through the channel, read by both sides. Keep the two
   `Rule` classes' fields in sync.
 - **Counting** (`Hourglass.kt`): from Android's usage events (`ACTIVITY_RESUMED` / `ACTIVITY_PAUSED`,
-  `SCREEN_NON_INTERACTIVE`), never by timing on our side, so keyboard popups, the notification shade and screen-off
-  are handled by the system. `Hourglass` holds the pure arithmetic (`used`, `freeAt`, `sessions`), covered by
-  `HourglassTest`.
+  `SCREEN_NON_INTERACTIVE` / `SCREEN_INTERACTIVE`), never by timing on our side, so keyboard popups, the notification
+  shade and screen-off are handled by the system. `sessions` follows each activity (by class: the instance id is
+  hidden). Another app's resume only suspends a session: a home swipe let go halfway logs the launcher's resume, then
+  its pause, and nothing for the app still on screen (seen on a Pixel 7 Pro, Android 17: two thirds of a day's
+  Instagram went uncounted). Pauses also come up to 2 s late, or not at all before a stop. To check against a phone:
+  `adb shell dumpsys usagestats` has the events, with instance ids. `Hourglass` holds the pure arithmetic (`used`,
+  `freeAt`, `sessions`), covered by `HourglassTest`.
 - **Pause**: once the budget is spent, `Rules.status` stores `until.<id>` = the first moment a whole minute is back
   (`freeAt`), so the app doesn't come back a few seconds at a time. While paused, the UI won't edit, delete or switch
   off the rule (self-control: loosening a rule must wait for the pause to end).
@@ -59,13 +63,15 @@ The enforcement is native (it must run without the Flutter UI); Flutter is only 
   rule (`Rules.extend` checks the cap; `grants.<id>` in the prefs). Given, not lent: `Hourglass.excuse` cuts the
   first 5 min on screen after a grant from the usage, so the next pause comes back as it was.
 - **Guard** (`Guard.kt`, a plain class that Hush runs): every second while the screen is on, reads the usage events
-  since the last poll (`Hourglass.front`, a few seconds of overlap) to follow the front app. **No accessibility
-  service**: with one on, Instagram scrolls noticeably slower (v1.0–1.2 had one; users uninstalled over it). On each
-  change of front app (or screen off and on) it checks the rules, then again when the time left runs out (a toast one
-  minute before). A spent rule whose app is on screen opens `MainActivity` with the `paused` extra; the
-  `SYSTEM_ALERT_WINDOW` permission ("display over other apps") is what lets it start an activity from the background
-  (checked on API 36). Pressing Home first would trigger the 5 s app-switch delay, so it doesn't. When the rule is
-  already paused (`until.<id>` stored), it covers the app at once. About 0.1 % CPU.
+  since the last poll (a few seconds of overlap, `Hourglass.changed` spots new ones). **No accessibility
+  service**: with one on, Instagram scrolls noticeably slower (v1.0–1.2 had one; users uninstalled over it). Each
+  time an activity comes or goes, or the screen comes on, it checks the rules, then again when the time left runs out
+  (a toast one minute before). Whether the app is on screen comes only from `Rules.status`: Guard keeps no
+  front app of its own, which could disagree with the counting. A spent rule whose app is on screen opens
+  `MainActivity` with the `paused` extra; the `SYSTEM_ALERT_WINDOW` permission ("display over other apps") is what
+  lets it start an activity from the background (checked on API 36). Pressing Home first would trigger the 5 s
+  app-switch delay, so it doesn't. It checks again 2 s later until the app is really covered: Android can drop or
+  delay that start.
 - **Hush** (`Hush.kt`, a NotificationListenerService): the system keeps it bound, so it hosts Guard. While a rule is
   paused, snoozes its apps' notifications until `until`, when Android posts them again. Tapping one would open the
   app straight into the message (Instagram marks it read) before Guard can cover it. Looks only at the package, never

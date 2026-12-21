@@ -18,8 +18,8 @@ data class Rule(
 /** A stretch of time one of a rule's apps was on screen, in epoch ms. */
 data class Session(val start: Long, val end: Long)
 
-/** The app in front ([pkg], null while the screen is off) after the usage events up to [seen]. */
-class Front(val pkg: String?, val seen: Long, val changed: Boolean)
+/** A usage event: its type (UsageEvents.Event), the activity's package and class, and when. */
+data class Move(val type: Int, val pkg: String, val cls: String, val time: Long)
 
 class Status(val used: Long, val left: Long, val open: Boolean, val until: Long, val sessions: List<Session>) {
     val blocked get() = until > 0
@@ -60,58 +60,82 @@ object Hourglass {
     }
 
     /**
-     * Turns usage events (type, package, time; in time order) into sessions of [apps] within [from, now].
-     * An app already on screen at [from] shows up as a pause without a resume.
+     * Turns usage events (in time order) into sessions of [apps] within [from, now]. Follows each activity like
+     * Android's own screen time does: another app coming to the front only suspends the session, since a home swipe
+     * let go halfway resumes the launcher, then pauses it, without a word about the app still on screen.
      */
-    fun sessions(events: Sequence<Triple<Int, String, Long>>, apps: Set<String>, from: Long, now: Long): List<Session> {
+    fun sessions(events: Sequence<Move>, apps: Set<String>, from: Long, now: Long): List<Session> {
         val out = mutableListOf<Session>()
         var start: Long? = null
-        // The apps' activities on screen: switching activities (Instagram's reels) can log the new one's resume
-        // before the old one's pause, which would end the session while the app is still in front.
-        var resumed = 0
-        var seen = false
+        // The apps' activities on screen, and those paused but not stopped yet (one class can be there twice).
+        val resumed = mutableMapOf<String, Int>()
+        val paused = mutableMapOf<String, Int>()
+        var cover: String? = null // another app's activity, resumed last
+        var dark = false
+        var known = false // whether an app already on screen at [from] would have shown up by now
+        fun MutableMap<String, Int>.take(a: String): Boolean {
+            val n = this[a] ?: return false
+            if (n > 1) this[a] = n - 1 else remove(a)
+            return true
+        }
         fun close(t: Long) {
             start?.let { out += Session(it, t) }
             start = null
-            resumed = 0
+            known = true
         }
-        for ((type, pkg, t) in events) {
-            when (type) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> if (pkg in apps) {
-                    resumed++
-                    if (start == null) start = t
-                } else close(t)
-                UsageEvents.Event.ACTIVITY_PAUSED -> if (pkg in apps) {
-                    if (start == null && !seen) start = from
-                    if (--resumed <= 0) close(t)
+        fun reopen(t: Long) {
+            if (start == null && !dark && cover == null && resumed.isNotEmpty()) start = t
+        }
+        for (e in events) {
+            val activity = "${e.pkg}/${e.cls}"
+            val ours = e.pkg in apps
+            when (e.type) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> if (ours) {
+                    resumed.merge(activity, 1, Int::plus)
+                    cover = null
+                    if (start == null) start = e.time
+                } else {
+                    close(e.time)
+                    cover = activity
                 }
-                UsageEvents.Event.SCREEN_NON_INTERACTIVE -> close(t)
-                else -> continue
+                UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED -> if (ours) {
+                    val stop = e.type == UsageEvents.Event.ACTIVITY_STOPPED
+                    // The stop that follows a pause says nothing new; without one (it happens), it counts as the pause.
+                    if (stop && paused.take(activity)) continue
+                    if (!stop) paused.merge(activity, 1, Int::plus)
+                    if (!resumed.take(activity)) {
+                        if (known || stop) continue // a screen already left: says nothing of the current one
+                        start = from // paused without a resume: on screen since before [from]
+                        known = true
+                    }
+                    if (resumed.isEmpty()) close(e.time)
+                } else if (activity == cover) {
+                    cover = null
+                    reopen(e.time)
+                }
+                UsageEvents.Event.SCREEN_NON_INTERACTIVE -> {
+                    close(e.time)
+                    dark = true
+                }
+                // Off and on again quickly, the activity may stay resumed: no new resume to start from.
+                UsageEvents.Event.SCREEN_INTERACTIVE -> {
+                    dark = false
+                    reopen(e.time)
+                }
             }
-            seen = true
         }
         close(now)
         return out
     }
 
-    /**
-     * Follows the app in front through the usage events (type, package, time; in time order) newer than [seen], from
-     * [front]. Changed if another app came to the front, or the screen went off (the app may need covering again).
-     */
-    fun front(events: Sequence<Triple<Int, String, Long>>, front: String?, seen: Long): Front {
-        var pkg = front
-        var last = seen
-        var changed = false
-        for ((type, p, t) in events) {
-            if (t <= seen) continue // already handled (polls overlap); not `last`: events can share a millisecond
-            last = t
-            when (type) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> if (p != pkg) { pkg = p; changed = true }
-                UsageEvents.Event.SCREEN_NON_INTERACTIVE -> { pkg = null; changed = true }
-            }
-        }
-        return Front(pkg, last, changed)
-    }
+    /** Whether [events] hold one, not in [handled], that may have put an app (back) on screen. */
+    fun changed(events: Collection<Move>, handled: Set<Move>) = events.any { it !in handled && it.type in MOVES }
+
+    // Another app's pause too: it can uncover the one below without any other event.
+    private val MOVES = setOf(
+        UsageEvents.Event.ACTIVITY_RESUMED, UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED,
+        UsageEvents.Event.SCREEN_INTERACTIVE,
+    )
 }
 
 /** Rules (written by the Flutter side as JSON) and their live status from Android's usage stats. */
@@ -119,6 +143,7 @@ object Rules {
     const val EXTRA = 5 * 60_000L
     const val EXTRAS = 3 // a day, per rule
     private const val DAY = 86_400_000L
+    private const val LEAD = 3_600_000L // read before the window, to know what was on screen when it starts
 
     fun prefs(c: Context) = c.getSharedPreferences("sablier", Context.MODE_PRIVATE)
 
@@ -138,7 +163,7 @@ object Rules {
         val from = now - rule.window
         // A grant's time is cut from the usage up to a window after it, so it needs the events from then.
         val grants = grants(c, rule.id).filter { it > from - rule.window }
-        val start = minOf(from, grants.minOrNull() ?: from)
+        val start = minOf(from, grants.minOrNull() ?: from) - LEAD
         val raw = Hourglass.sessions(events(c, start, now), rule.apps, start, now)
         val sessions = Hourglass.excuse(raw, grants, EXTRA, rule.window)
         val used = Hourglass.used(sessions, from, now)
@@ -153,7 +178,7 @@ object Rules {
             prefs(c).edit().putLong(key, until).apply()
         }
         val open = raw.lastOrNull()?.end == now
-        return Status(used, if (until > 0) 0 else maxOf(0, rule.budget - used) + bonus, open, until, sessions)
+        return Status(used, if (until > 0) 0 else maxOf(0, rule.budget - used) + bonus, open, until, sessions.filter { it.end > from })
     }
 
     /** When the pause screen gave a rule more time (epoch ms, the last two days). */
@@ -179,6 +204,6 @@ object Rules {
     fun events(c: Context, from: Long, now: Long) = sequence {
         val events = c.getSystemService(UsageStatsManager::class.java).queryEvents(from, now)
         val e = UsageEvents.Event()
-        while (events.getNextEvent(e)) yield(Triple(e.eventType, e.packageName, e.timeStamp))
+        while (events.getNextEvent(e)) yield(Move(e.eventType, e.packageName.orEmpty(), e.className.orEmpty(), e.timeStamp))
     }
 }
